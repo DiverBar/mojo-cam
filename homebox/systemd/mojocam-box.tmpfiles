@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Folders for the Mojo Cam home computer kit (installed as /etc/tmpfiles.d/mojocam-box.conf).
+# Type Path                          Mode User         Group        Age
+d      /var/lib/mojocam-box          0750 mojocam-desk mojocam-desk -
+d      /var/lib/mojocam-box/fetched  0750 mojocam-desk mojocam-desk -
+d      /run/mojocam-box              0755 root         root         -
+d      /run/mojocam-box/forget       0700 mojocam-desk mojocam-desk -

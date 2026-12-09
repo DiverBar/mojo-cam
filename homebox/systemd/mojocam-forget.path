@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# When the desk queues a "forget me", run the narrow root step that removes only that phone.
+[Unit]
+Description=Watch for phones asking to be forgotten (Mojo Cam)
+
+[Path]
+DirectoryNotEmpty=/run/mojocam-box/forget
+Unit=mojocam-forget.service
+
+[Install]
+WantedBy=paths.target

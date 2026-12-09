@@ -1,0 +1,31 @@
+Mojo Cam turns an old Android phone into a camera for your home, and lets your other phones watch it, talk through it and record from it. Everything stays in your home: no accounts, no passwords, no outside servers, no Google services.
+
+<b>How it works</b>
+<ul>
+<li>Put the old phone where you want to watch (a pet, a door, a room) and start Mojo Cam as the camera.</li>
+<li>On your own phone, open Mojo Cam, tap Remote and scan the code on the camera phone. That's the whole setup.</li>
+</ul>
+
+<b>What you can do</b>
+<ul>
+<li>Watch the live picture, with pinch to zoom.</li>
+<li>Listen to the room, and hold a button to talk through the camera phone's speaker.</li>
+<li>Play a chime, whistle or beep to get a pet's attention.</li>
+<li>Record on the camera phone (inside the phone or on its SD card) and play recordings back from your phone.</li>
+<li>Record by itself when something moves, only in the areas you choose.</li>
+<li>Get a warning when the camera's battery is low, it's unplugged, it's hot, or it stops answering.</li>
+<li>Watch from away too, through a home computer (an old laptop or a Raspberry Pi) that a helper sets up once. No outside service carries your picture.</li>
+<li>Invite a guest for 1, 7 or 30 days, or with no end date, and remove any phone at any time without the others having to scan again.</li>
+</ul>
+
+<b>Private by design</b>
+<ul>
+<li>The picture, sound and recordings go only between your own phones.</li>
+<li>Phones connect by scanning a short-lived code once. Each phone gets its own key.</li>
+<li>Every connection is encrypted, and your phone checks it is really talking to your camera.</li>
+<li>Guests can only watch (and listen, if you allow it). The camera itself refuses everything else.</li>
+</ul>
+
+Works on Android 7 and newer, so phones from a drawer can get a second life.
+
+Mojo Cam is free and open-source software (GPL-3.0-or-later).

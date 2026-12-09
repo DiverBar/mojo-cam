@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Mojo Cam app icon, concept A ("Just Mojo"). SPDX-License-Identifier: GPL-3.0-or-later -->
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512" viewBox="0 0 200 200">
+  <title>Mojo Cam</title>
+  <defs>
+    <g id="mojo">
+      <g stroke="#141418" stroke-width="3.5" stroke-linejoin="round">
+        <path d="M52 104 C40 70 30 40 34 14 C48 22 72 44 88 64 Z" fill="#26262B"/>
+        <path d="M148 104 C160 70 170 40 166 14 C152 22 128 44 112 64 Z" fill="#26262B"/>
+        <path d="M100 54 C128 54 152 72 152 102 C152 128 136 150 122 166 C114 176 108 182 100 182 C92 182 86 176 78 166 C64 150 48 128 48 102 C48 72 72 54 100 54 Z" fill="#26262B"/>
+      </g>
+      <g stroke="#80CBC4" stroke-width="2.8" stroke-linejoin="round">
+        <path d="M54 88 C48 68 45 50 46 35 C56 46 67 55 76 66 Z" fill="#5E5E66"/>
+        <path d="M146 88 C152 68 155 50 154 35 C144 46 133 55 124 66 Z" fill="#5E5E66"/>
+      </g>
+      <path d="M34 14 C30 22 26 30 23 39 C31 35 39 32 47 30 Z" fill="#3A3A41" stroke="#141418" stroke-width="2" stroke-linejoin="round"/>
+      <path d="M166 14 C170 22 174 30 177 39 C169 35 161 32 153 30 Z" fill="#3A3A41" stroke="#141418" stroke-width="2" stroke-linejoin="round"/>
+      <path d="M100 56 C128 56 150 72 150 102 C150 128 134 150 120 166 C113 175 107 180 100 180 C112 158 124 118 100 56 Z" fill="#1E1E22"/>
+      <path d="M80 143 C86 134 114 134 120 143 C122 160 111 176 100 177 C89 176 78 160 80 143 Z" fill="#F4F2EE"/>
+      <path d="M95 57 C98 55 102 55 105 57 L102 106 C101 109 99 109 98 106 Z" fill="#F4F2EE"/>
+      <ellipse cx="76" cy="113" rx="15" ry="17" fill="#F4F6F8"/><ellipse cx="124" cy="113" rx="15" ry="17" fill="#F4F6F8"/>
+      <ellipse cx="77" cy="114" rx="12" ry="14" fill="#1789C9"/><ellipse cx="123" cy="114" rx="12" ry="14" fill="#1789C9"/>
+      <ellipse cx="77" cy="119" rx="10" ry="8.5" fill="#38B8EA"/><ellipse cx="123" cy="119" rx="10" ry="8.5" fill="#38B8EA"/>
+      <ellipse cx="77" cy="123" rx="6.5" ry="4" fill="#9BE0F6"/><ellipse cx="123" cy="123" rx="6.5" ry="4" fill="#9BE0F6"/>
+      <ellipse cx="77" cy="112" rx="5.5" ry="6.5" fill="#0C1620"/><ellipse cx="123" cy="112" rx="5.5" ry="6.5" fill="#0C1620"/>
+      <path d="M89 146 C89 140 111 140 111 146 C111 153 106 158 100 160 C94 158 89 153 89 146 Z" fill="#141518"/>
+      <path d="M95 167 Q100 179 105 167 Z" fill="#F08A96"/>
+      <path d="M100 160 L100 166 M88 165 Q100 175 112 165" fill="none" stroke="#141518" stroke-width="2.6" stroke-linecap="round"/>
+    </g>
+  </defs>
+  <rect width="200" height="200" fill="#E6CFAE"/>
+  <path d="M0 176 C60 164 140 164 200 176 L200 200 L0 200 Z" fill="#D2B48A"/>
+  <circle cx="100" cy="110" r="84" fill="#80CBC4"/>
+  <circle cx="100" cy="110" r="76" fill="#1F93D2"/>
+  <circle cx="100" cy="110" r="64" fill="#2FA9E2"/>
+  <g transform="translate(6 8) scale(0.94)"><use xlink:href="#mojo" href="#mojo"/></g>
+</svg>

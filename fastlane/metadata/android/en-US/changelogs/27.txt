@@ -1,0 +1,6 @@
+First public release.
+- Live picture, listen, hold to talk, attention sounds
+- Recording and playback, motion recording with motion areas
+- Camera battery, unplugged, hot and not-answering warnings
+- Guest invites with end dates; remove any phone at any time
+- Watch from away with a home computer (an old laptop or a Raspberry Pi), set up once by a helper

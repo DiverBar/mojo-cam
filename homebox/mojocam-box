@@ -1,0 +1,547 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Mojo Cam home computer: the helper's menu and commands. Everything needs root (sudo).
+#   sudo mojocam-box                  menu: Add / Remove / List / Check / Change the camera's address
+#   sudo mojocam-box setup            first-time setup (install.sh runs this for you)
+#   sudo mojocam-box add NAME         new code for one phone (shown at most 2 minutes, then cleared)
+#   sudo mojocam-box remove NAME      that phone can never connect again (lost or stolen phone)
+#   sudo mojocam-box list             phones, tunnel address, last connected, last fetched the address
+#   sudo mojocam-box check            is everything working?
+#   sudo mojocam-box change-camera    the camera phone got a new home address
+#   sudo mojocam-box process-forgets  (run by the system) remove phones that asked to be forgotten
+# A phone's code opens ONLY the camera and only for Mojo Cam. Phone private keys are never stored on this
+# computer - only their public halves in /etc/wireguard/wg0.conf.
+set -euo pipefail
+
+SELF=$(readlink -f "$0")   # the menu runs each action as a new process of this script (so set -e stays on)
+KIT=$(dirname "$SELF")
+# shellcheck source=lib/wg.sh
+source "$KIT/lib/wg.sh"
+# shellcheck source=lib/checks.sh
+source "$KIT/lib/checks.sh"
+
+CONF=/etc/wireguard/wg0.conf
+BOX_CONF=/etc/mojocam-box/box.conf
+STATE=/var/lib/mojocam-box
+ADDRESS_JSON=$STATE/address.json
+FETCHED=$STATE/fetched
+FORGET=/run/mojocam-box/forget
+LOCK=/run/mojocam-box/box.lock
+DESK_USER=mojocam-desk
+SYSCTL_FILE=/etc/sysctl.d/99-mojocam-box.conf
+CAMERA_PORT=8765
+SHOW_SECONDS=120
+SLEEP_TARGETS=(sleep.target suspend.target hibernate.target hybrid-sleep.target)
+TITLE="Mojo Cam home computer"
+
+# ---------------------------------------------------------------- small helpers
+
+say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+die() { echo "$*" >&2; exit 1; }
+need_root() { [ "$(id -u)" -eq 0 ] || die "Please run it with sudo, like this:  sudo mojocam-box $*"; }
+sync_wg() { wg syncconf wg0 <(wg-quick strip wg0); }
+wg_up() { wg show wg0 >/dev/null 2>&1; }
+
+# Runs a command as the desk user. The desk's folders (fetched/, the forget queue) belong to that user, so
+# root never deletes inside them itself: a link planted there can then only reach what the desk user could anyway.
+as_desk() { setpriv --reuid="$(id -u "$DESK_USER")" --regid="$(id -g "$DESK_USER")" --clear-groups -- "$@"; }
+forget_fetched() {   # IP -> drop the "last fetched the address" mark of that tunnel address
+    valid_forget_ip "$1" || return 0
+    as_desk rm -f -- "$FETCHED/$1" || true
+}
+
+# One change to wg0.conf at a time (the menu, a helper's command and a "forget me" could meet).
+take_lock() { mkdir -p "$(dirname "$LOCK")"; exec 9>"$LOCK"; flock 9; }
+
+# Questions: a whiptail box on a terminal, plain lines otherwise.
+have_box() { [ -t 0 ] && [ -t 1 ] && command -v whiptail >/dev/null; }
+ask_yes_no() {   # QUESTION [default-no] -> true for yes
+    if have_box; then
+        if [ "${2:-}" = default-no ]; then whiptail --title "$TITLE" --defaultno --yesno "$1" 20 74
+        else whiptail --title "$TITLE" --yesno "$1" 20 74; fi
+        return
+    fi
+    local a; printf '%s\n' "$1"; read -r -p "Type yes or no: " a; [[ $a =~ ^[Yy] ]]
+}
+ask_text() {   # QUESTION -> the answer on stdout (empty if cancelled)
+    if have_box; then whiptail --title "$TITLE" --inputbox "$1" 12 74 3>&1 1>&2 2>&3 || true; return; fi
+    local a; printf '%s\n' "$1" >&2; read -r a; printf '%s' "$a"
+}
+show_text() {   # TEXT -> shown until the helper presses OK / Enter
+    if have_box; then whiptail --title "$TITLE" --msgbox "$1" 22 76; return; fi
+    printf '%s\n' "$1"
+}
+
+# The settings file. Read line by line - never run as a script - and each value checked.
+load_box_conf() {
+    [ -r "$BOX_CONF" ] || die "This computer isn't set up yet. Run:  sudo mojocam-box setup"
+    CAMERA= HOME_IP= IFACE= MODE=
+    local key value
+    while IFS='=' read -r key value; do
+        case $key in
+            CAMERA) CAMERA=$value ;; HOME_IP) HOME_IP=$value ;; IFACE) IFACE=$value ;; MODE) MODE=$value ;;
+            CAMERA_PORT) [ "$value" = "$CAMERA_PORT" ] || die "$BOX_CONF: the camera port must be $CAMERA_PORT." ;;
+        esac
+    done < "$BOX_CONF"
+    valid_ipv4 "$CAMERA" || die "$BOX_CONF has no proper camera address. Use: sudo mojocam-box change-camera"
+    valid_ipv4 "$HOME_IP" || die "$BOX_CONF has no proper address for this computer. Use: sudo mojocam-box change-camera"
+    [[ $IFACE =~ ^[A-Za-z0-9_.@-]{1,15}$ ]] || die "$BOX_CONF has no proper network name (IFACE)."
+    [[ $MODE =~ ^(dedicated|shared)$ ]] || die "$BOX_CONF: MODE must be dedicated or shared."
+}
+
+write_box_conf() {   # uses CAMERA HOME_IP IFACE MODE
+    install -d -m 700 -o root -g root "$(dirname "$BOX_CONF")"
+    local tmp; tmp=$(mktemp "$BOX_CONF.XXXXXX")
+    printf 'CAMERA=%s\nCAMERA_PORT=%s\nHOME_IP=%s\nIFACE=%s\nMODE=%s\n' \
+        "$CAMERA" "$CAMERA_PORT" "$HOME_IP" "$IFACE" "$MODE" > "$tmp"
+    chmod 600 "$tmp"; mv -f "$tmp" "$BOX_CONF"
+}
+
+# How this computer reaches the camera: sets IFACE and HOME_IP (this computer's own home address).
+find_route_to() {   # CAMERA
+    local route; route=$(ip -4 route get "$1" 2>/dev/null || true)
+    IFACE=$(awk '{for (i=1;i<NF;i++) if ($i=="dev") {print $(i+1); exit}}' <<<"$route")
+    HOME_IP=$(awk '{for (i=1;i<NF;i++) if ($i=="src") {print $(i+1); exit}}' <<<"$route")
+    [ -n "$IFACE" ] && valid_ipv4 "$HOME_IP" ||
+        die "This computer can't find the way to $1. Is it on the same home network (Wi-Fi or cable) as the camera?"
+    [ "$IFACE" != wg0 ] || die "The camera address $1 points into the tunnel. Please check the address on the camera phone."
+}
+
+# The home's public address, as the address watcher last saw it (empty if not known yet).
+known_address() {
+    [ -r "$ADDRESS_JSON" ] || return 0
+    local a
+    a=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("address") or "")' "$ADDRESS_JSON" 2>/dev/null || true)
+    valid_ipv4 "$a" && printf '%s' "$a"
+    return 0
+}
+address_age() {   # -> seconds since the watcher last checked (empty if never)
+    [ -r "$ADDRESS_JSON" ] || return 0
+    python3 -c 'import json,sys,time; print(int(time.time() - float(json.load(open(sys.argv[1]))["checked"])))' \
+        "$ADDRESS_JSON" 2>/dev/null || true
+}
+agreed_age() {   # -> seconds since the two websites last AGREED on the address (empty if never; see lib/address.py)
+    [ -r "$ADDRESS_JSON" ] || return 0
+    python3 -B -c 'import json,sys,time; sys.path.insert(0, sys.argv[2]); from address import agreed_at
+t = agreed_at(json.load(open(sys.argv[1]))); print("" if t is None else int(time.time() - t))' \
+        "$ADDRESS_JSON" "$KIT/lib" 2>/dev/null || true
+}
+
+# Shows TEXT as a QR picture in its own window when there is a desktop (easier to scan than terminal characters),
+# as the logged-in user. The picture goes straight through a pipe into the window: no file is ever written,
+# because the code holds the phone's private key.
+PICTURE_PID=
+show_picture() {
+    local user=${SUDO_USER:-} home
+    [ -n "$user" ] && [ -n "${DISPLAY:-}" ] && command -v display >/dev/null || return 1
+    home=$(getent passwd "$user" | cut -d: -f6)
+    printf '%s' "$1" | qrencode -s 10 -m 4 -o - | sudo -u "$user" env DISPLAY="$DISPLAY" XAUTHORITY="$home/.Xauthority" \
+        display -title "Mojo Cam away code - scan it with the phone" png:- >/dev/null 2>&1 &
+    PICTURE_PID=$!
+}
+close_picture() { [ -z "$PICTURE_PID" ] || kill "$PICTURE_PID" 2>/dev/null || true; PICTURE_PID=; }
+
+# The firewall lines for the tunnel: phones reach only the camera (and the desk on this computer).
+write_rules_into_conf() {   # uses CAMERA IFACE; replaces the PostUp/PostDown lines in wg0.conf
+    local up down tmp
+    up=$(postup_rules "$CAMERA" "$CAMERA_PORT" "$IFACE")
+    down=$(postdown_rules "$CAMERA" "$CAMERA_PORT" "$IFACE")
+    # A temp file next to wg0.conf (root-only), since it holds this computer's private key; then one mv, so a
+    # full disk leaves the old wg0.conf whole instead of an empty one.
+    tmp=$(umask 077; mktemp "$CONF.XXXXXX")
+    if ! awk -v up="PostUp   = $up" -v down="PostDown = $down" '
+        /^PostUp[ \t]*=/   { print up; next }
+        /^PostDown[ \t]*=/ { print down; next }
+        { print }' "$CONF" > "$tmp"; then
+        rm -f "$tmp"; die "Couldn't write the new firewall lines (is the disk full?). $CONF was not changed."
+    fi
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$CONF"
+}
+
+# ---------------------------------------------------------------- setup
+
+setup_shared_address_check() {
+    say "1/6 Can phones reach this home from outside?"
+    local route; route=$(timeout 60 tracepath -n -m 5 1.1.1.1 2>/dev/null || true)
+    if looks_shared_address <<<"$route"; then
+        ask_yes_no "Warning: your internet provider seems to share one internet address between many homes.
+
+When that is so, phones cannot reach this home from outside, and watching from away will not work. Many mobile-data and fixed-wireless home internet services work this way.
+
+You can try anyway: the final test (a phone on mobile data, see Check in the menu) tells for sure.
+
+Try anyway?" default-no || die "Stopped. Nothing was changed. You can ask the internet provider for a 'public IPv4 address' and run  sudo mojocam-box setup  again."
+    else
+        echo "No sign of a shared internet address. (The phone test at the end tells for sure.)"
+    fi
+}
+
+setup_find_camera() {
+    say "2/6 Finding the camera phone"
+    local found choice items=() addr _port
+    found=$(timeout 15 avahi-browse -rtp _camremote._tcp 2>/dev/null | cameras_from_avahi || true)
+    CAMERA=
+    if [ -n "$found" ] && have_box; then
+        while read -r addr _port; do items+=("$addr" "Mojo Cam found here"); done <<<"$found"
+        items+=("other" "Type the address myself")
+        choice=$(whiptail --title "$TITLE" --menu "Mojo Cam phones found on this network. Viewer phones show up here too.
+
+Pick the address that the CAMERA phone shows on its screen:" 20 74 8 "${items[@]}" 3>&1 1>&2 2>&3) || die "Stopped. Nothing was changed."
+        [ "$choice" = other ] || CAMERA=$choice
+    elif [ -n "$found" ]; then
+        echo "Mojo Cam phones found on this network (viewer phones show up here too):"
+        while read -r addr _port; do echo "  $addr"; done <<<"$found"
+    fi
+    if [ -z "$CAMERA" ]; then
+        CAMERA=$(ask_text "Type the camera's address, exactly as the camera phone shows it on its screen (four numbers with dots, e.g. 192.168.0.20):")
+        CAMERA=${CAMERA%%:*}   # in case the port was typed too
+    fi
+    valid_ipv4 "$CAMERA" || die "'$CAMERA' isn't an address like 192.168.0.20. Nothing was changed. Run  sudo mojocam-box setup  again."
+    echo "Camera: $CAMERA"
+}
+
+setup_ask_mode() {
+    say "3/6 What else is this computer used for?"
+    if ask_yes_no "Is this computer also used for other things (browsing, work, games...)?
+
+Yes = shared: the setup changes only what away watching needs, and tells you what else would be safer.
+No  = dedicated: the setup also turns on automatic security updates and keeps it from sleeping." default-no
+    then MODE=shared; else MODE=dedicated; fi
+    echo "This computer: $MODE"
+}
+
+setup_tunnel() {
+    say "4/6 Setting up the tunnel and the services"
+    find_route_to "$CAMERA"
+    echo "Network: $IFACE   This computer's home address: $HOME_IP"
+    local key
+    key=$(wg genkey)
+    # The private key goes straight into the root-only file (printf is built in: it never shows in a process list).
+    (umask 077; install -d -m 700 /etc/wireguard
+     printf '[Interface]\nAddress = %s/24\nListenPort = %s\nPrivateKey = %s\nPostUp   = x\nPostDown = x\n' \
+         "$WG_BOX_ADDR" "$WG_PORT" "$key" > "$CONF")
+    unset key
+    write_rules_into_conf
+    write_box_conf
+
+    printf 'net.ipv4.ip_forward = 1\n' > "$SYSCTL_FILE"
+    sysctl -q -p "$SYSCTL_FILE"
+
+    systemctl enable --now wg-quick@wg0.service
+    systemctl enable --now mojocam-desk.service mojocam-address.timer mojocam-forget.path
+    echo "Asking two websites for this home's internet address..."
+    systemctl start mojocam-address.service || true
+    local a; a=$(known_address)
+    if [ -n "$a" ]; then echo "Home internet address: $a"
+    else echo "The home's internet address isn't known yet (it is checked again every 15 minutes). Check later with:  sudo mojocam-box check"; fi
+}
+
+is_laptop() { compgen -G '/sys/class/power_supply/BAT*' >/dev/null; }
+auto_updates_on() { apt-config dump 2>/dev/null | grep -q '^APT::Periodic::Unattended-Upgrade "1";'; }
+sleep_blocked() { local t; for t in "${SLEEP_TARGETS[@]}"; do [ "$(systemctl is-enabled "$t" 2>/dev/null)" = masked ] || return 1; done; }
+
+setup_keep_safe() {
+    say "5/6 Security updates and staying awake"
+    if [ "$MODE" = dedicated ]; then
+        printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' \
+            > /etc/apt/apt.conf.d/20auto-upgrades
+        systemctl enable --now unattended-upgrades.service >/dev/null 2>&1 || true
+        echo "Automatic security updates: on."
+        if is_laptop; then
+            systemctl mask "${SLEEP_TARGETS[@]}" >/dev/null
+            echo "This is a laptop: sleep is now turned off, so it stays reachable. Keep it plugged in."
+        fi
+    else
+        if auto_updates_on; then echo "Automatic security updates: on. Good."
+        else echo "Automatic security updates: OFF. This computer lets phones in from outside, so please turn them on"
+             echo "  (on Debian/Ubuntu/Raspberry Pi OS:  sudo dpkg-reconfigure -plow unattended-upgrades )."; fi
+        if is_laptop; then
+            if sleep_blocked; then echo "Sleep: off. Good."
+            else echo "Sleep: ON. While this laptop sleeps, nobody can watch from away. Turn sleep off in its settings,"
+                 echo "  or keep it awake while you are out."; fi
+        fi
+        echo "A computer that does nothing else is safer; this one is shared, so only what away watching needs was changed."
+    fi
+    if ufw status 2>/dev/null | grep -q '^Status: active'; then
+        ufw allow "$WG_PORT"/udp >/dev/null
+        echo "The firewall (ufw) is on: allowed the tunnel's port $WG_PORT/udp through it."
+    fi
+}
+
+setup_router_steps() {
+    say "6/6 Last step: the router"
+    cat <<EOF
+On the home router's settings page (often printed on a sticker on the router):
+  1. Port forwarding: forward UDP port $WG_PORT to this computer, $HOME_IP.
+     Forward nothing else.
+  2. Address reservation (also called "DHCP reservation" or "static lease"):
+     - this computer -> $HOME_IP
+     - the camera phone -> $CAMERA
+     so neither address changes after a restart.
+
+Then make a code for each owner's phone:  sudo mojocam-box add dads-phone   (any simple name)
+And test:  sudo mojocam-box check
+EOF
+}
+
+cmd_setup() {
+    [ ! -e "$CONF" ] || die "$CONF already exists - stopping so nothing gets overwritten.
+(This computer already has a WireGuard tunnel. If Mojo Cam is already set up here, use the menu:  sudo mojocam-box )"
+    for c in wg wg-quick qrencode tracepath avahi-browse whiptail python3 iptables flock; do
+        command -v "$c" >/dev/null || die "'$c' is missing. Please run install.sh from the kit first."
+    done
+    setup_shared_address_check
+    setup_find_camera
+    setup_ask_mode
+    take_lock
+    setup_tunnel
+    setup_keep_safe
+    setup_router_steps
+}
+
+# ---------------------------------------------------------------- phones
+
+cmd_add() {
+    local name=${1:-}
+    valid_name "$name" || die "Give the phone a simple name, e.g. dads-phone (letters, numbers, - or _, no spaces)."
+    load_box_conf
+    take_lock
+    has_peer "$CONF" "$name" && die "There's already a phone called '$name'. Remove it first or pick another name."
+    wg_up || die "The tunnel isn't running. Try:  sudo mojocam-box check"
+    local endpoint; endpoint=$(known_address)
+    [ -n "$endpoint" ] || die "This computer doesn't know the home's internet address yet (it is checked every 15 minutes).
+Try again in a few minutes, or see:  sudo mojocam-box check"
+    local ip key pub box_pub text
+    ip=$(next_free_ip "$CONF")
+    # An old "forget me" still queued for this address must not remove the new phone.
+    if valid_forget_ip "$ip"; then
+        as_desk rm -f -- "$FORGET/$ip" || die "Couldn't clear an old 'forget me' request for $ip. Nothing was changed."
+    fi
+    box_pub=$(wg show wg0 public-key)
+    key=$(wg genkey); pub=$(printf '%s' "$key" | wg pubkey)
+    printf '\n[Peer]\n# %s\nPublicKey = %s\nAllowedIPs = %s/32\n' "$name" "$pub" "$ip" >> "$CONF"
+    forget_fetched "$ip"   # a fresh phone has never fetched the address
+    sync_wg
+    exec 9>&-   # let go of the lock: the code stays on screen up to 2 minutes, nobody else should wait for that
+    echo "Added $name ($ip). On that phone: Mojo Cam > Remote > Set up away access, then scan:"
+    text=$(phone_conf "$key" "$ip" "$box_pub" "$endpoint" "$CAMERA" "$HOME_IP")
+    unset key
+    printf '%s\n' "$text" | qrencode -t ansiutf8
+    show_picture "$text" && echo "The same code is also open in its own window (easier to scan)."
+    unset text
+    echo "The code disappears in $SHOW_SECONDS seconds, or press Enter when it's scanned."
+    read -r -t "$SHOW_SECONDS" _ || true
+    close_picture
+    clear
+    printf '\033[3J'   # also the terminal's scrollback: the code held the phone's private key
+    echo "Code cleared. $name can reach only the camera. To cut it off later:  sudo mojocam-box remove $name"
+}
+
+cmd_remove() {
+    local name=${1:-} ip
+    valid_name "$name" || die "Which phone? See the names with:  sudo mojocam-box list"
+    take_lock
+    ip=$(list_peers "$CONF" | awk -v n="$name" '$1 == n { print $2; exit }')
+    remove_peer "$CONF" "$name"
+    forget_fetched "$ip"
+    wg_up && sync_wg
+    echo "$name can no longer connect."
+}
+
+# The narrow root step behind "forget me": each queued file is named after the tunnel address that asked.
+# Only that phone is removed; anything else in the queue is deleted and ignored.
+cmd_process_forgets() {
+    [ -d "$FORGET" ] || return 0
+    plain_dir "$FORGET" || { echo "$FORGET is not a plain folder - ignoring the queue." >&2; return 0; }
+    take_lock
+    local f ip name changed=
+    shopt -s nullglob dotglob
+    for f in "$FORGET"/*; do
+        ip=${f##*/}
+        as_desk rm -rf -- "$f" || true   # emptied as the desk user, whatever was put there
+        [ -r "$CONF" ] || continue
+        valid_forget_ip "$ip" || continue
+        name=$(peer_name_for_ip "$CONF" "$ip")
+        [ -n "$name" ] || continue
+        remove_peer "$CONF" "$name"
+        forget_fetched "$ip"
+        echo "Removed $name ($ip): the phone asked to be forgotten."
+        changed=1
+    done
+    if [ -n "$changed" ] && wg_up; then sync_wg; fi
+}
+
+cmd_list() {
+    load_box_conf
+    local hs name ip pub t when fetched
+    hs=$(wg show wg0 latest-handshakes 2>/dev/null || true)
+    printf '%-20s %-12s %-26s %s\n' PHONE ADDRESS "LAST CONNECTED" "LAST FETCHED THE ADDRESS"
+    list_peers "$CONF" | while read -r name ip pub; do
+        t=$(awk -v k="$pub" '$1 == k { print $2 }' <<<"$hs")
+        if [ -z "$t" ] || [ "$t" = 0 ]; then when="never (since start-up)"; else when=$(date -d "@$t" '+%Y-%m-%d %H:%M'); fi
+        if valid_forget_ip "$ip" && [ -e "$FETCHED/$ip" ]; then fetched=$(date -r "$FETCHED/$ip" '+%Y-%m-%d %H:%M')
+        else fetched=never; fi
+        printf '%-20s %-12s %-26s %s\n' "$name" "$ip" "$when" "$fetched"
+    done
+}
+
+# ---------------------------------------------------------------- check
+
+cmd_check() {
+    load_box_conf
+    local bad=0 u a age agreed
+    ok()      { echo "  ok       $*"; }
+    problem() { echo "  PROBLEM  $*"; bad=$((bad+1)); }
+    say "Checking this computer"
+    for u in wg-quick@wg0.service mojocam-desk.service mojocam-address.timer mojocam-forget.path; do
+        if systemctl is-active --quiet "$u"; then ok "$u is running"
+        else problem "$u is not running (try: sudo systemctl restart $u)"; fi
+    done
+    if wg_up; then ok "the tunnel (wg0) is up"; else problem "the tunnel (wg0) is down (try: sudo systemctl restart wg-quick@wg0)"; fi
+    if [ "$(sysctl -n net.ipv4.ip_forward 2>/dev/null)" = 1 ]; then ok "this computer passes phones' traffic on to the camera (net.ipv4.ip_forward = 1)"
+    else problem "this computer doesn't pass traffic on (net.ipv4.ip_forward isn't 1). Try:  sudo sysctl -p $SYSCTL_FILE"; fi
+    if iptables -C FORWARD -i wg0 -d "$CAMERA" -p tcp --dport "$CAMERA_PORT" -j ACCEPT 2>/dev/null; then
+        ok "the firewall lets phones reach the camera ($CAMERA:$CAMERA_PORT)"
+    else
+        problem "the firewall line that lets phones reach the camera is missing (try: sudo systemctl restart wg-quick@wg0)"
+    fi
+    if iptables -C INPUT -i wg0 -d "$WG_BOX_ADDR" -p tcp --dport "$DESK_PORT" -j ACCEPT 2>/dev/null; then
+        ok "the firewall lets phones ask this computer for the home's address"
+    else
+        problem "the firewall line for the address desk is missing (try: sudo systemctl restart wg-quick@wg0)"
+    fi
+    a=$(known_address); age=$(address_age); agreed=$(agreed_age)
+    if [ -z "$a" ]; then problem "the home's internet address isn't known (the two websites didn't agree, or there's no internet)"
+    elif [ -z "$age" ] || [ "$age" -gt 1800 ]; then problem "the home's address ($a) wasn't checked in the last 30 minutes"
+    elif [ -z "$agreed" ] || [ "$agreed" -gt 7200 ]; then
+        problem "The home computer hasn't been able to confirm the home's internet address for ${agreed:+$((agreed / 3600)) }hours or more.
+           The last one it knows is $a; if it has changed, phones away from home can't find home.
+           Is the internet working here? It tries again every 15 minutes by itself."
+    else ok "the home's internet address is $a (checked $((age / 60)) min ago)"; fi
+    if timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$CAMERA" "$CAMERA_PORT" 2>/dev/null; then
+        ok "the camera answers at $CAMERA:$CAMERA_PORT"
+    else
+        problem "the camera doesn't answer at $CAMERA:$CAMERA_PORT (is Mojo Cam open on the camera phone, and on the home Wi-Fi?)"
+    fi
+    echo
+    if [ "$bad" -eq 0 ]; then echo "Everything here looks right."; else echo "$bad problem(s) found - see above."; fi
+    cat <<EOF
+
+The last test needs a phone: on an owner's phone, turn Wi-Fi OFF (use mobile data), open Mojo Cam > Remote.
+If the live picture shows, away watching works. If it doesn't: check the router forwards UDP $WG_PORT to $HOME_IP,
+and see the guide's "shared internet address" part.
+EOF
+    [ "$bad" -eq 0 ]
+}
+
+# ---------------------------------------------------------------- change the camera's address
+
+start_again() {   # RC: start the tunnel and the desk after change-camera stopped them; say plainly if not
+    trap - EXIT
+    if systemctl start wg-quick@wg0.service && systemctl start mojocam-desk.service; then
+        [ "$1" -eq 0 ] || echo "Something went wrong while changing the camera's address. The tunnel was started again;
+please run:  sudo mojocam-box check" >&2
+    else
+        echo "PROBLEM: the tunnel didn't start again, so watching from away is OFF. Try:
+  sudo systemctl restart wg-quick@wg0
+then:  sudo mojocam-box check" >&2
+        [ "$1" -ne 0 ] || exit 1
+    fi
+}
+
+cmd_change_camera() {
+    load_box_conf
+    local old=$CAMERA new names
+    new=$(ask_text "The camera's address now is $old.
+
+Type the camera's NEW address, exactly as the camera phone shows it (e.g. 192.168.0.20):")
+    new=${new%%:*}
+    valid_ipv4 "$new" || die "'$new' isn't an address like 192.168.0.20. Nothing was changed."
+    [ "$new" != "$old" ] || die "That's the same address as before. Nothing was changed."
+    find_route_to "$new"
+    plain_dir "$FETCHED" || die "$FETCHED is not a plain folder (it may have been tampered with). Nothing was changed.
+Please ask for help before going on."
+    take_lock
+    names=$(list_peers "$CONF" | awk '{print $1}' | paste -sd, - | sed 's/,/, /g')
+    ask_yes_no "The camera's address changes from $old to $new.
+
+Every away phone must then get a NEW code (Add a phone), so these phones are removed now:
+  ${names:-(none)}
+
+Continue?" default-no || die "Stopped. Nothing was changed."
+    # Stop the tunnel first, so its old firewall lines are taken away with the old camera address.
+    systemctl stop wg-quick@wg0.service ||
+        die "The tunnel couldn't be stopped, so nothing was changed. Try again, or restart this computer first."
+    # From here on, whatever happens, the tunnel and the desk are started again (see start_again).
+    trap 'start_again $?' EXIT
+    if iptables -S FORWARD 2>/dev/null | grep -qF -- "-d $old/32 -i wg0 -p tcp -m tcp --dport $CAMERA_PORT"; then
+        echo "Note: old firewall lines for $old are still there. Restart this computer once after this to clear them."
+    fi
+    CAMERA=$new
+    local n; for n in $(list_peers "$CONF" | awk '{print $1}'); do remove_peer "$CONF" "$n"; done
+    write_rules_into_conf
+    write_box_conf
+    as_desk find "$FETCHED" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + ||
+        echo "Note: some old 'last fetched' marks couldn't be cleared (harmless)."
+    trap - EXIT
+    start_again 0
+    echo "Done. The camera is now $CAMERA. Every owner's phone needs a new code: sudo mojocam-box add NAME"
+    echo "On each phone, first tap Forget away access, then scan the new code."
+}
+
+# ---------------------------------------------------------------- the menu
+
+pause() { echo; read -r -p "Press Enter to go back to the menu... " _ || true; }
+
+menu() {
+    [ -r "$BOX_CONF" ] || die "This computer isn't set up yet. Run:  sudo mojocam-box setup"
+    have_box || die "The menu needs a terminal. Or use the commands:  sudo mojocam-box add|remove|list|check|change-camera"
+    local choice name items
+    # Each action runs as its own process ("$SELF" ...): inside it, set -e stops at the first error.
+    while true; do
+        choice=$(whiptail --title "$TITLE" --cancel-button Exit --menu "What would you like to do?" 18 64 6 \
+            add "Add a phone" \
+            remove "Remove a phone" \
+            list "List phones" \
+            check "Check everything is working" \
+            camera "Change the camera's address" 3>&1 1>&2 2>&3) || { clear; return 0; }
+        clear
+        case $choice in
+            add)
+                name=$(ask_text "A simple name for the phone, e.g. dads-phone (letters, numbers, - or _):")
+                [ -z "$name" ] || "$SELF" add "$name" || true
+                pause ;;
+            remove)
+                items=()
+                while read -r name _; do [ -z "$name" ] || items+=("$name" ""); done < <(list_peers "$CONF")
+                if [ ${#items[@]} -eq 0 ]; then show_text "There are no phones to remove."; continue; fi
+                name=$(whiptail --title "$TITLE" --menu "Which phone should never connect again?" 20 64 10 \
+                    "${items[@]}" 3>&1 1>&2 2>&3) || continue
+                clear
+                if ask_yes_no "Remove $name? It can never connect again (it would need a new code)." default-no; then
+                    clear; "$SELF" remove "$name" || true; pause
+                fi ;;
+            list)   "$SELF" list || true; pause ;;
+            check)  "$SELF" check || true; pause ;;
+            camera) "$SELF" change-camera || true; pause ;;
+        esac
+    done
+}
+
+main() {
+    need_root "$@"
+    case ${1:-} in
+        "")              menu ;;
+        setup)           cmd_setup ;;
+        add)             cmd_add "${2:-}" ;;
+        remove)          cmd_remove "${2:-}" ;;
+        list)            cmd_list ;;
+        check)           cmd_check ;;
+        change-camera)   cmd_change_camera ;;
+        process-forgets) cmd_process_forgets ;;
+        *) sed -n '3,11p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    esac
+}
+
+main "$@"

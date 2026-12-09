@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Everything stays encrypted (HTTPS to the camera) except the home computer's small "desk", which is only ever
+     reached inside the app's own WireGuard tunnel (already encrypted) at 10.8.0.1. Android 9+ refuses plain http
+     unless it is allowed here, so it is allowed for that one address only. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">10.8.0.1</domain>
+    </domain-config>
+</network-security-config>

@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Mojo Cam address watcher: asks two websites for the home's public address; both must agree.
+# Started by mojocam-address.timer every 15 minutes.
+[Unit]
+Description=Mojo Cam address watcher (two sites must agree)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=mojocam-desk
+Group=mojocam-desk
+ExecStart=/usr/bin/python3 /opt/mojocam-box/lib/address.py
+UMask=0027
+TimeoutStartSec=2min
+# Hardening: it only needs the internet (HTTPS) and to write /var/lib/mojocam-box.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mojocam-box
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native

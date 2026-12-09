@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The narrow privileged step: removes a phone only if it asked from its own tunnel address.
+# Runs as root (it edits /etc/wireguard/wg0.conf and updates the running tunnel); it empties the queue
+# as mojocam-desk (setpriv), so root never deletes inside the desk user's folders itself.
+[Unit]
+Description=Remove phones that asked to be forgotten (Mojo Cam)
+
+[Service]
+Type=oneshot
+ExecStart=/opt/mojocam-box/mojocam-box process-forgets
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/wireguard /var/lib/mojocam-box /run/mojocam-box
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_FOWNER CAP_CHOWN CAP_SETUID CAP_SETGID
+SystemCallArchitectures=native

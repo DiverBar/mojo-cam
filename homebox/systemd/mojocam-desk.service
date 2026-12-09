@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Mojo Cam address desk: answers phones inside the tunnel only (10.8.0.1:8766).
+# It tells a phone the home's address, and queues "forget me" for the phone that asks.
+[Unit]
+Description=Mojo Cam address desk (inside the tunnel only)
+After=wg-quick@wg0.service
+BindsTo=wg-quick@wg0.service
+
+[Service]
+Type=simple
+User=mojocam-desk
+Group=mojocam-desk
+ExecStart=/usr/bin/python3 /opt/mojocam-box/lib/desk.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+# Hardening: it only needs to listen on one address, read address.json and write two small folders.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mojocam-box/fetched /run/mojocam-box/forget
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+# Enabled = started whenever the tunnel starts (and stopped with it, by BindsTo above).
+WantedBy=wg-quick@wg0.service
